@@ -1,0 +1,146 @@
+name: Build Dua & Zikr APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Validate and build debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (with Gradle cache)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            gradle/wrapper/gradle-wrapper.properties
+            **/*.gradle
+            **/*.gradle.kts
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses >/dev/null 2>&1 || true
+
+      - name: Install required Android SDK packages
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0" >/dev/null
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Validate required files
+        run: |
+          set -euo pipefail
+          required=(
+            settings.gradle
+            build.gradle
+            gradle.properties
+            gradlew
+            gradlew.bat
+            gradle/wrapper/gradle-wrapper.jar
+            gradle/wrapper/gradle-wrapper.properties
+            app/build.gradle
+            app/src/main/AndroidManifest.xml
+            app/src/main/java/com/ahmed/azkartv/MainActivity.kt
+            app/src/main/assets/index.html
+            app/src/main/assets/app.css
+            app/src/main/assets/app.js
+            app/src/main/assets/fonts/NotoNastaliqUrdu-Regular.ttf
+            app/src/main/assets/content/content.json
+            app/src/main/assets/content/sections.json
+            app/src/main/res/drawable-xhdpi/tv_banner.png
+            tools/validate.py
+            tools/test_logic.py
+          )
+          for f in "${required[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::missing required file $f"
+              exit 1
+            fi
+          done
+          echo "All required files present."
+
+      - name: Validate JSON syntax
+        run: |
+          python3 - <<'PY'
+          import glob, json, sys
+          failed = False
+          for f in glob.glob("app/src/main/assets/content/*.json"):
+              try:
+                  with open(f, encoding="utf-8") as fh:
+                      json.load(fh)
+                  print("Valid JSON:", f)
+              except Exception as e:
+                  print(f"::error::invalid JSON {f}: {e}")
+                  failed = True
+          sys.exit(1 if failed else 0)
+          PY
+
+      - name: Content validation (duplicate Arabic, schema, counts)
+        run: python3 tools/validate.py
+
+      - name: Logic tests (repeat parsing, mixed flow, settings, contract)
+        run: python3 tools/test_logic.py
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Build debug APK (wrapper, with retry on transient download failures)
+        run: |
+          set +e
+          for i in 1 2 3; do
+            echo "::group::Gradle build attempt $i of 3"
+            ./gradlew --no-daemon :app:assembleDebug --stacktrace
+            status=$?
+            echo "::endgroup::"
+            if [ $status -eq 0 ]; then
+              echo "Build succeeded on attempt $i."
+              exit 0
+            fi
+            echo "Attempt $i failed (exit $status)."
+            if [ $i -lt 3 ]; then
+              echo "Clearing any partial Gradle distribution and retrying..."
+              rm -rf ~/.gradle/wrapper/dists/gradle-8.9-bin* || true
+              sleep 30
+            fi
+          done
+          echo "::error::Gradle build failed after 3 attempts."
+          exit 1
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dua-and-zikr-debug
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+  smoke:
+    name: DOM runtime smoke test (non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install jsdom
+        run: npm install jsdom@24 --no-audit --no-fund
+      - name: Run DOM smoke test
+        run: node tools/dom_smoke.mjs
